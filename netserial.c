@@ -145,6 +145,8 @@ static void ns_put_line(char *line, int n)
     if ((urgent || was_quiet) && s_efd >= 0) {   // eventfd write: no lwIP, no logging, ISR-safe
         uint64_t one = 1;
         write(s_efd, &one, sizeof one);
+    } else if (urgent && s_efd < 0 && s_task) {
+        xTaskNotifyGive(s_task);   // no eventfd: the polling fallback still flushes urgent lines now
     }
 }
 
@@ -291,14 +293,27 @@ static void ns_task(void *arg)
             wait = left > 0 ? left : 0;
         }
         if (resend_in != UINT32_MAX && (wait < 0 || resend_in < (uint32_t)wait)) wait = (int32_t)resend_in;
-        if (wait < 0 && s_efd < 0) wait = CONFIG_NETSERIAL_FLUSH_MS;   // no eventfd: poll as before
+        bool urgent = false;
+        int r;
         fd_set rf;
         FD_ZERO(&rf);
-        FD_SET(fd, &rf);
-        if (s_efd >= 0) FD_SET(s_efd, &rf);
-        struct timeval tv = { .tv_sec = wait / 1000, .tv_usec = (wait % 1000) * 1000 };
-        int r = select((s_efd > fd ? s_efd : fd) + 1, &rf, NULL, NULL, wait < 0 ? NULL : &tv);
-        bool urgent = false;
+        if (s_efd < 0) {
+            // No eventfd: poll as before (FLUSH_MS), woken early by the hook's notification for an
+            // urgent line; the socket is drained after every wake.
+            uint32_t w = wait < 0 ? CONFIG_NETSERIAL_FLUSH_MS : (uint32_t)wait;
+            r = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(w)) > 0 ? 1 : 0;
+            if (r) {
+                taskENTER_CRITICAL(&s_mux);
+                urgent = s_urgent;
+                s_urgent = false;
+                taskEXIT_CRITICAL(&s_mux);
+            }
+        } else {
+            FD_SET(fd, &rf);
+            FD_SET(s_efd, &rf);
+            struct timeval tv = { .tv_sec = wait / 1000, .tv_usec = (wait % 1000) * 1000 };
+            r = select((s_efd > fd ? s_efd : fd) + 1, &rf, NULL, NULL, wait < 0 ? NULL : &tv);
+        }
         if (r > 0 && s_efd >= 0 && FD_ISSET(s_efd, &rf)) {
             uint64_t v;
             read(s_efd, &v, sizeof v);
