@@ -328,7 +328,13 @@ static void ns_task(void *arg)
         bool hello = drain_rx(fd, &peer, &have_peer);
         // Send when urgent, for a HELLO's SYNC, when the flush or a resend is due; an ACK alone only
         // frees the ring.
-        bool due = r == 0 || ns_off_diff(next_flush, now_ms()) <= 0;
+        // Due only when a real deadline passed (not when a fallback ACK poll merely timed out).
+        bool due = ns_off_diff(next_flush, now_ms()) <= 0;
+        if (!due && have_peer) {
+            taskENTER_CRITICAL(&s_mux);
+            due = ns_tx_resend_in_ms(&s_tx, now_ms()) == 0;
+            taskEXIT_CRITICAL(&s_mux);
+        }
         if (!urgent && !hello && !due) continue;
         next_flush = now_ms() + CONFIG_NETSERIAL_FLUSH_MS;
         if (have_peer) send_pending(fd, &peer);
