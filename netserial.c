@@ -1,9 +1,11 @@
 // netserial ESP-IDF glue: the esp_log hook copies each formatted line into the ring under a spinlock
 // and returns (it never blocks, allocates or touches lwIP, so a log call from the tcpip or Wi-Fi task
 // cannot recurse into the stack). A low-priority task owns the socket: it reads HELLO/ACK from the
-// host and sends what ns_tx decides, at CONFIG_NETSERIAL_FLUSH_MS, or at once after an error line or
-// when the ring reaches half full. While sent bytes await their ACK it listens on the socket, so the
-// ACK frees the ring within a round trip instead of at the next flush.
+// host and sends what ns_tx decides, CONFIG_NETSERIAL_FLUSH_MS after the first unsent line, or at once
+// after an error line or when the ring reaches half full. It waits in one select() on the socket and
+// an eventfd the hook signals, with a timeout only for a pending flush or resend: with nothing to
+// send it does not wake until a line is logged or a datagram arrives. While sent bytes await their
+// ACK it listens on the socket, so the ACK frees the ring within a round trip.
 #include "netserial.h"
 #include "ns_line.h"
 #include "ns_frame.h"
@@ -16,6 +18,7 @@
 #include "esp_system.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_vfs_eventfd.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -23,10 +26,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #define LINE_MAX_BYTES 192   // longer lines are truncated, as a line on a 192-column console would be
+#define FALLBACK_ACK_POLL_MS 50   // no eventfd and an ACK awaited: how often the socket is drained
 #define LINE_POOL 4          // static line buffers: logging tasks do not carry LINE_MAX_BYTES on their stack
-#define ACK_POLL_MS 50       // while awaiting an ACK: how often a hook notification is noticed
 
 _Static_assert((CONFIG_NETSERIAL_RING_SIZE & (CONFIG_NETSERIAL_RING_SIZE - 1)) == 0,
                "CONFIG_NETSERIAL_RING_SIZE must be a power of two");
@@ -38,6 +42,8 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static vprintf_like_t s_prev;
 static netserial_filter_t s_filter;
 static TaskHandle_t s_task;
+static int s_efd = -1;      // eventfd the hook signals to wake the sender task
+static bool s_urgent;       // an error line or half-full ring since the task last looked (s_mux)
 static bool s_started;
 static char s_pool[LINE_POOL][LINE_MAX_BYTES];
 static uint8_t s_pool_busy;   // bit i: s_pool[i] is in use (guarded by s_mux)
@@ -127,14 +133,22 @@ static void ns_put_line(char *line, int n)
     n = ns_line_fit(line, n, LINE_MAX_BYTES);
     if (n <= 0 || (s_filter && !s_filter(line, n))) return;
     taskENTER_CRITICAL(&s_mux);
+    bool was_quiet = !ns_tx_has_unsent(&s_tx);   // first line of a batch: start the flush clock
     uint32_t before = ns_ring_used(&s_ring);
     ns_ring_write(&s_ring, line, (uint32_t)n);
     bool half = ns_ring_crossed_half(&s_ring, before, ns_ring_used(&s_ring));
+    bool urgent = half || ns_line_is_error(line, n);
+    s_urgent |= urgent;
 #if CONFIG_NETSERIAL_LAST_WORDS_SIZE > 0
     ns_lw_write(&s_lw, line, (uint32_t)n);   // kept even when the ring is full and dropping
 #endif
     taskEXIT_CRITICAL(&s_mux);
-    if ((half || ns_line_is_error(line, n)) && s_task) xTaskNotifyGive(s_task);   // send now
+    if ((urgent || was_quiet) && s_efd >= 0) {   // eventfd write: no lwIP, no logging, ISR-safe
+        uint64_t one = 1;
+        write(s_efd, &one, sizeof one);
+    } else if (urgent && s_efd < 0 && s_task) {
+        xTaskNotifyGive(s_task);   // no eventfd: the polling fallback still flushes urgent lines now
+    }
 }
 
 // Every pooled buffer is in use (logging tasks preempted mid-line): format on this task's stack.
@@ -233,16 +247,6 @@ static bool drain_rx(int fd, struct sockaddr_in *peer, bool *have_peer)
     }
 }
 
-// Wait up to ms for a datagram on fd.
-static void wait_readable(int fd, uint32_t ms)
-{
-    fd_set rf;
-    FD_ZERO(&rf);
-    FD_SET(fd, &rf);
-    struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
-    select(fd + 1, &rf, NULL, NULL, &tv);
-}
-
 static void send_pending(int fd, const struct sockaddr_in *peer)
 {
     static uint8_t out[NS_FRAME_MAX];
@@ -277,23 +281,61 @@ static void ns_task(void *arg)
     }
     uint32_t next_flush = now_ms() + CONFIG_NETSERIAL_FLUSH_MS;
     for (;;) {
+        uint32_t now = now_ms();
         taskENTER_CRITICAL(&s_mux);
-        bool awaiting = have_peer && ns_tx_awaiting_ack(&s_tx);
+        bool unsent = ns_tx_has_unsent(&s_tx);
+        uint32_t resend_in = have_peer ? ns_tx_resend_in_ms(&s_tx, now) : UINT32_MAX;
         taskEXIT_CRITICAL(&s_mux);
-        int32_t left = ns_off_diff(next_flush, now_ms());
-        uint32_t wait = left > 0 ? (uint32_t)left : 0;
-        bool woken;
-        if (awaiting) {
-            // Listen for the ACK; a notification (error line, half full) is noticed within ACK_POLL_MS.
-            wait_readable(fd, wait < ACK_POLL_MS ? wait : ACK_POLL_MS);
-            woken = ulTaskNotifyTake(pdTRUE, 0) > 0;
-        } else {
-            woken = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait)) > 0;
+        // Timeout only for work with a deadline; none (block) when there is nothing to send, or
+        // no host to send it to (a HELLO on the socket wakes the select).
+        int32_t wait = -1;
+        if (have_peer && unsent) {
+            int32_t left = ns_off_diff(next_flush, now);
+            wait = left > 0 ? left : 0;
         }
-        woken |= drain_rx(fd, &peer, &have_peer);
-        // Send on the flush interval or when woken; an ACK alone only frees the ring (the radio
-        // batches output at the flush interval).
-        if (!woken && ns_off_diff(next_flush, now_ms()) > 0) continue;
+        if (resend_in != UINT32_MAX && (wait < 0 || resend_in < (uint32_t)wait)) wait = (int32_t)resend_in;
+        bool urgent = false;
+        int r;
+        fd_set rf;
+        FD_ZERO(&rf);
+        if (s_efd < 0) {
+            // No eventfd: poll as before (FLUSH_MS), woken early by the hook's notification for an
+            // urgent line; the socket is drained after every wake.
+            uint32_t w = wait < 0 ? CONFIG_NETSERIAL_FLUSH_MS : (uint32_t)wait;
+            if (resend_in != UINT32_MAX && w > FALLBACK_ACK_POLL_MS) w = FALLBACK_ACK_POLL_MS;   // see ACKs
+            r = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(w)) > 0 ? 1 : 0;
+            if (r) {
+                taskENTER_CRITICAL(&s_mux);
+                urgent = s_urgent;
+                s_urgent = false;
+                taskEXIT_CRITICAL(&s_mux);
+            }
+        } else {
+            FD_SET(fd, &rf);
+            FD_SET(s_efd, &rf);
+            struct timeval tv = { .tv_sec = wait / 1000, .tv_usec = (wait % 1000) * 1000 };
+            r = select((s_efd > fd ? s_efd : fd) + 1, &rf, NULL, NULL, wait < 0 ? NULL : &tv);
+        }
+        if (r > 0 && s_efd >= 0 && FD_ISSET(s_efd, &rf)) {
+            uint64_t v;
+            read(s_efd, &v, sizeof v);
+            taskENTER_CRITICAL(&s_mux);
+            urgent = s_urgent;
+            s_urgent = false;
+            taskEXIT_CRITICAL(&s_mux);
+            if (!unsent) next_flush = now_ms() + CONFIG_NETSERIAL_FLUSH_MS;   // a new batch starts
+        }
+        bool hello = drain_rx(fd, &peer, &have_peer);
+        // Send when urgent, for a HELLO's SYNC, when the flush or a resend is due; an ACK alone only
+        // frees the ring.
+        // Due only when a real deadline passed (not when a fallback ACK poll merely timed out).
+        bool due = ns_off_diff(next_flush, now_ms()) <= 0;
+        if (!due && have_peer) {
+            taskENTER_CRITICAL(&s_mux);
+            due = ns_tx_resend_in_ms(&s_tx, now_ms()) == 0;
+            taskEXIT_CRITICAL(&s_mux);
+        }
+        if (!urgent && !hello && !due) continue;
         next_flush = now_ms() + CONFIG_NETSERIAL_FLUSH_MS;
         if (have_peer) send_pending(fd, &peer);
     }
@@ -358,6 +400,10 @@ esp_err_t netserial_start(netserial_filter_t filter)
 #endif
     ns_tx_init(&s_tx, &s_ring, esp_random(), CONFIG_NETSERIAL_ACK_MODE, CONFIG_NETSERIAL_RESEND_MS);
     s_filter = filter;
+    // ESP_ERR_INVALID_STATE: the app registered eventfd already, which is fine.
+    esp_vfs_eventfd_config_t efd_cfg = ESP_VFS_EVENTD_CONFIG_DEFAULT();
+    esp_err_t er = esp_vfs_eventfd_register(&efd_cfg);
+    if (er == ESP_OK || er == ESP_ERR_INVALID_STATE) s_efd = eventfd(0, EFD_SUPPORT_ISR);
     if (xTaskCreate(ns_task, "netserial", 3072, NULL, 2, &s_task) != pdPASS) return ESP_ERR_NO_MEM;
     s_started = true;
     s_prev = esp_log_set_vprintf(ns_vprintf);
