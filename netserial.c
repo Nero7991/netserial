@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #define LINE_MAX_BYTES 192   // longer lines are truncated, as a line on a 192-column console would be
+#define FALLBACK_ACK_POLL_MS 50   // no eventfd and an ACK awaited: how often the socket is drained
 #define LINE_POOL 4          // static line buffers: logging tasks do not carry LINE_MAX_BYTES on their stack
 
 _Static_assert((CONFIG_NETSERIAL_RING_SIZE & (CONFIG_NETSERIAL_RING_SIZE - 1)) == 0,
@@ -301,6 +302,7 @@ static void ns_task(void *arg)
             // No eventfd: poll as before (FLUSH_MS), woken early by the hook's notification for an
             // urgent line; the socket is drained after every wake.
             uint32_t w = wait < 0 ? CONFIG_NETSERIAL_FLUSH_MS : (uint32_t)wait;
+            if (resend_in != UINT32_MAX && w > FALLBACK_ACK_POLL_MS) w = FALLBACK_ACK_POLL_MS;   // see ACKs
             r = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(w)) > 0 ? 1 : 0;
             if (r) {
                 taskENTER_CRITICAL(&s_mux);
