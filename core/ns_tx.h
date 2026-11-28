@@ -36,3 +36,7 @@ void ns_tx_on_ack(ns_tx_t *t, uint32_t off, uint32_t now_ms);
 // Bytes are out and an ACK for them is expected soon (the caller should listen for it rather than
 // wait for the next flush). False once the resends gave up: nobody is listening.
 bool ns_tx_awaiting_ack(const ns_tx_t *t);
+// Something is ready to go out now: unsent ring bytes, a SYNC, or a DROPPED report.
+bool ns_tx_has_unsent(const ns_tx_t *t);
+// ms until the next resend cycle is due (0: due now), or UINT32_MAX when no ACK is awaited.
+uint32_t ns_tx_resend_in_ms(const ns_tx_t *t, uint32_t now_ms);

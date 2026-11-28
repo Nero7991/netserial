@@ -97,3 +97,19 @@ bool ns_tx_awaiting_ack(const ns_tx_t *t)
 {
     return t->ack_mode && t->send_off != t->ring->tail_off && t->resends < NS_TX_MAX_RESENDS;
 }
+
+bool ns_tx_has_unsent(const ns_tx_t *t)
+{
+    const ns_ring_t *r = t->ring;
+    return t->send_off != r->head_off || t->sync_pending || r->dropped != t->reported_dropped ||
+           t->resend_dropped;
+}
+
+uint32_t ns_tx_resend_in_ms(const ns_tx_t *t, uint32_t now_ms)
+{
+    if (!ns_tx_awaiting_ack(t)) {
+        return UINT32_MAX;
+    }
+    uint32_t elapsed = now_ms - t->last_progress_ms;
+    return elapsed >= t->resend_ms ? 0 : t->resend_ms - elapsed;
+}

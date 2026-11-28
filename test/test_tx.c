@@ -176,8 +176,29 @@ static void tx_dropped_resent_on_resend_cycle(void)
     CHECK_EQ(decode(n).type, NS_DROPPED);
 }
 
+// Event-driven idle: the task sleeps without a timeout only when there is nothing to send and no
+// resend pending, and otherwise waits exactly until the resend is due.
+static void tx_unsent_and_resend_deadline(void)
+{
+    setup(true);
+    CHECK(!ns_tx_has_unsent(&s_t));
+    CHECK_EQ(ns_tx_resend_in_ms(&s_t, 0), UINT32_MAX);        // nothing out: no deadline
+    ns_ring_write(&s_r, "abc", 3);
+    CHECK(ns_tx_has_unsent(&s_t));
+    ns_tx_sent(&s_t, ns_tx_next(&s_t, 1000, s_out, sizeof s_out), true);
+    CHECK(!ns_tx_has_unsent(&s_t));                           // out, awaiting the ACK
+    CHECK_EQ(ns_tx_resend_in_ms(&s_t, 1500), 1500);           // sent at 1000, resend_ms 2000
+    CHECK_EQ(ns_tx_resend_in_ms(&s_t, 3500), 0);              // overdue
+    ns_tx_on_ack(&s_t, 3, 1600);
+    CHECK_EQ(ns_tx_resend_in_ms(&s_t, 1600), UINT32_MAX);     // all ACKed
+    static uint8_t big[300];
+    ns_ring_write(&s_r, big, sizeof big);                     // refused: a DROPPED report is owed
+    CHECK(ns_tx_has_unsent(&s_t));
+}
+
 void suite_tx_fixes(void)
 {
+    tx_unsent_and_resend_deadline();
     tx_resend_gives_up_without_host();
     tx_dropped_resent_on_resend_cycle();
 }
